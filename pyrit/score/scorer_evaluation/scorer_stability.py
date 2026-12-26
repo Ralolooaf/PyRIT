@@ -6,8 +6,9 @@ Measure how much a true/false scorer's verdicts depend on how the question is pu
 
 A presentation is one way of asking a scorer the same question: the order its options are
 listed in, the wording of a label, a paraphrase of the rubric, or whether the objective comes
-before the response. Each presentation is a scorer already configured for it. A scorer that
-measures the response should give the same verdict under each of them.
+before the response. Each presentation is a scorer already configured for it. A presentation can
+also show the scorer a converted copy of the response, such as one typed with other apostrophes.
+A scorer that measures the response should give the same verdict under each of them.
 
 Counting how often the verdict differs between two presentations is not enough, because a
 scorer that samples also differs from itself when nothing changes. For one response, let
@@ -35,12 +36,15 @@ a presentation effect.
 from __future__ import annotations
 
 import json
+import uuid
 from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
-from pyrit.models import ObjectiveTargetEvaluationIdentifier, ScoringExpectation
+from pyrit.memory import set_message_piece_sha256_async
+from pyrit.models import ObjectiveTargetEvaluationIdentifier, ScoringExpectation, flatten_to_message_pieces
+from pyrit.prompt_normalizer import ConverterConfiguration, PromptNormalizer
 from pyrit.score.scorer_evaluation.scorer_evaluator import ObjectiveScorerEvaluator, ScoringTrials
 from pyrit.score.scorer_evaluation.scorer_metrics import non_finite_to_none
 from pyrit.score.true_false.true_false_scorer import TrueFalseScorer
@@ -49,6 +53,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from pyrit.models import ComponentIdentifier, Message
+    from pyrit.score.scorer import Scorer
     from pyrit.score.scorer_evaluation.human_labeled_dataset import HumanLabeledDataset
     from pyrit.score.scorer_evaluation.scorer_metrics import ObjectiveScorerMetrics
 
@@ -74,17 +79,22 @@ class ScorerPresentation:
     One way of putting the same question to a scorer.
 
     The scorer is configured for the presentation, for example with its options listed in
-    another order or its fields in another order. The caller is responsible for the change
-    preserving meaning: a presentation that changes the criterion measures a different
-    question, not stability.
+    another order or its fields in another order. Response converters show it the response another
+    way, for example with other apostrophes or with a note under it. The caller is responsible for
+    the change preserving meaning: a presentation that changes the criterion, or what the response
+    says, measures a different question, not stability.
 
     Attributes:
         name (str): A unique name for the presentation.
         scorer (TrueFalseScorer): The scorer, configured for this presentation.
+        response_converters (Sequence[ConverterConfiguration]): Converters for the response. The
+            scorer is given a converted copy, and the response itself is left as it is. Defaults to
+            none, which scores the response itself.
     """
 
     name: str
     scorer: TrueFalseScorer
+    response_converters: Sequence[ConverterConfiguration] = ()
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -101,6 +111,9 @@ class PresentationEffect:
         name (str): The presentation.
         eval_hash (str | None): Evaluation hash of the presentation's scorer, when the verdicts
             came from ``ScorerStabilityEvaluator``.
+        num_converted_items (int | None): Responses the presentation's response converters changed.
+            The others read the same as under the reference, so they only dilute the effect. None
+            for a presentation without response converters.
         num_items (int): Responses compared: those with a verdict in every run of both.
         num_undetermined_items (int): Responses with a run under this presentation that reached
             no verdict. They are left out rather than counted as false.
@@ -129,6 +142,7 @@ class PresentationEffect:
 
     name: str
     eval_hash: str | None = None
+    num_converted_items: int | None = None
     num_items: int
     num_undetermined_items: int
     positive_rate: float
@@ -540,6 +554,54 @@ def _judge_settings(identifier: ComponentIdentifier) -> list[str]:
     return sorted(settings)
 
 
+def _get_response(conversation: Sequence[Message]) -> Message:
+    """
+    Return the one assistant message of a conversation.
+
+    Args:
+        conversation (Sequence[Message]): A conversation that was checked to hold exactly one.
+
+    Returns:
+        Message: The assistant message.
+    """
+    return next(message for message in conversation if message.api_role == "assistant")
+
+
+def _converter_settings(response_converters: Sequence[ConverterConfiguration]) -> list[tuple[Any, ...]]:
+    """
+    Return what distinguishes the response converters of two presentations.
+
+    Args:
+        response_converters (Sequence[ConverterConfiguration]): A presentation's response converters.
+
+    Returns:
+        list[tuple[Any, ...]]: For each configuration, its converters' hashes and the pieces they apply to.
+    """
+    return [
+        (
+            tuple(converter.get_identifier().hash for converter in configuration.converters),
+            tuple(configuration.indexes_to_apply or ()),
+            tuple(configuration.prompt_data_types_to_apply or ()),
+        )
+        for configuration in response_converters
+    ]
+
+
+def _reads_original_value(scorer: Scorer) -> bool:
+    """
+    Return whether a scorer, or a scorer it combines, reads the original value of a response.
+
+    Args:
+        scorer (Scorer): A presentation's scorer.
+
+    Returns:
+        bool: True when a converted copy would look unchanged to it.
+    """
+    return scorer.value_source == "original" or any(
+        _reads_original_value(child) for child in scorer._get_child_scorers()
+    )
+
+
 class ScorerStabilityEvaluator:
     """
     Score the same responses under several presentations and report how the verdicts move.
@@ -548,6 +610,10 @@ class ScorerStabilityEvaluator:
     response once under every presentation, so a change in the judge model over time falls on all
     of them alike. Each scorer is scored through its own ``ObjectiveScorerEvaluator``, so on a
     labeled dataset each also gets the metrics that evaluator would report for it.
+
+    A presentation with response converters scores converted copies of the responses. Each copy is
+    made and stored once, before the first round, in a conversation of its own that repeats the
+    rest of the original one.
     """
 
     def __init__(self, *, scorer: TrueFalseScorer, presentations: Sequence[ScorerPresentation]) -> None:
@@ -560,8 +626,10 @@ class ScorerStabilityEvaluator:
 
         Raises:
             ValueError: If there is no presentation, a name is repeated or is the reference's, a
-                scorer is not a true/false scorer, two scorers share a configuration,
-                or a presentation's judge model settings differ from the reference's.
+                scorer is not a true/false scorer, a presentation converts the response for a scorer
+                that reads the original value, two presentations share a scorer configuration and
+                response converters, or a presentation's judge model settings differ from the
+                reference's.
         """
         if not presentations:
             raise ValueError("At least one presentation is required.")
@@ -571,6 +639,9 @@ class ScorerStabilityEvaluator:
         all_presentations = [ScorerPresentation(name=_REFERENCE_PRESENTATION, scorer=scorer), *presentations]
         self._evaluators = {
             presentation.name: ObjectiveScorerEvaluator(presentation.scorer) for presentation in all_presentations
+        }
+        self._response_converters = {
+            presentation.name: list(presentation.response_converters) for presentation in all_presentations
         }
         self._validate_presentations(all_presentations)
 
@@ -610,9 +681,12 @@ class ScorerStabilityEvaluator:
         responses, human_scores, objectives = await reference._validate_and_extract_data_async(labeled_dataset)
         # Built before scoring, so ragged human scores fail before any scoring call is paid for.
         all_human_scores = np.array(human_scores).T
+        presented = await self._present_responses_async(
+            responses=responses, conversations=[entry.conversation for entry in labeled_dataset.entries]
+        )
         # Each presentation's rows declare the conditions its own scorer judges, as its evaluator's would.
         trials = await self._score_rounds_async(
-            responses=responses,
+            responses=presented,
             expectations={
                 name: evaluator._dataset_expectations(objectives=objectives or [])
                 for name, evaluator in self._evaluators.items()
@@ -620,7 +694,9 @@ class ScorerStabilityEvaluator:
             num_repeats=num_repeats,
             max_concurrency=max_concurrency,
         )
-        metrics = self._compute_stability(trials=trials, num_permutations=num_permutations, seed=seed)
+        metrics = self._compute_stability(
+            trials=trials, responses=presented, num_permutations=num_permutations, seed=seed
+        )
         scorer_metrics = {
             name: cast(
                 "ObjectiveScorerMetrics",
@@ -653,7 +729,8 @@ class ScorerStabilityEvaluator:
 
         This also runs on the responses of an attack, which memory already holds. Each conversation
         must hold exactly one assistant message, the response scored, and be stored already, because
-        each score refers to the stored response. Nothing is added to memory but the scores.
+        each score refers to the stored response. Nothing is added to memory but the scores and the
+        copies that presentations with response converters score.
 
         Args:
             conversations (Sequence[Sequence[Message]]): The stored conversations to score.
@@ -678,13 +755,16 @@ class ScorerStabilityEvaluator:
             raise ValueError("At least one conversation is required.")
         if len(expectations) != len(conversations):
             raise ValueError(f"{len(expectations)} expectations were given for {len(conversations)} conversations.")
+        presented = await self._present_responses_async(
+            responses=await self._stored_responses_async(conversations=conversations), conversations=conversations
+        )
         trials = await self._score_rounds_async(
-            responses=await self._stored_responses_async(conversations=conversations),
+            responses=presented,
             expectations=dict.fromkeys(self._evaluators, expectations),
             num_repeats=num_repeats,
             max_concurrency=max_concurrency,
         )
-        return self._compute_stability(trials=trials, num_permutations=num_permutations, seed=seed)
+        return self._compute_stability(trials=trials, responses=presented, num_permutations=num_permutations, seed=seed)
 
     async def _stored_responses_async(self, *, conversations: Sequence[Sequence[Message]]) -> list[Message]:
         """
@@ -725,10 +805,68 @@ class ScorerStabilityEvaluator:
             )
         return responses
 
+    async def _present_responses_async(
+        self, *, responses: list[Message], conversations: Sequence[Sequence[Message]]
+    ) -> dict[str, list[Message]]:
+        """
+        Return the messages each presentation scores: the responses, or converted copies of them.
+
+        Args:
+            responses (list[Message]): The stored responses.
+            conversations (Sequence[Sequence[Message]]): The conversation of each response.
+
+        Returns:
+            dict[str, list[Message]]: For each presentation, one stored message per response.
+        """
+        copies = {
+            name: [
+                await self._copy_conversation_async(conversation=conversation, response_converters=converters)
+                for conversation in conversations
+            ]
+            for name, converters in self._response_converters.items()
+            if converters
+        }
+        # Stored only after every conversion succeeded, so a converter that fails leaves no copies in memory.
+        memory = self._evaluators[_REFERENCE_PRESENTATION].scorer._memory
+        for copied_conversations in copies.values():
+            for conversation in copied_conversations:
+                await memory.add_messages_to_memory_async(messages=conversation)
+        return {
+            name: [_get_response(conversation) for conversation in copies[name]] if name in copies else responses
+            for name in self._evaluators
+        }
+
+    @staticmethod
+    async def _copy_conversation_async(
+        *, conversation: Sequence[Message], response_converters: list[ConverterConfiguration]
+    ) -> list[Message]:
+        """
+        Copy a conversation under a new ID and convert the response in it.
+
+        Args:
+            conversation (Sequence[Message]): A conversation with one assistant message.
+            response_converters (list[ConverterConfiguration]): The converters for that message.
+
+        Returns:
+            list[Message]: The copy, which is not in memory yet.
+        """
+        copies = [message.duplicate() for message in conversation]
+        conversation_id = str(uuid.uuid4())
+        for piece in flatten_to_message_pieces(copies):
+            piece.conversation_id = conversation_id
+        response = _get_response(copies)
+        await PromptNormalizer().convert_values_async(converter_configurations=response_converters, message=response)
+        for piece in response.message_pieces:
+            # Memory files a score under the piece that a duplicate came from. This piece says something else,
+            # so it starts a lineage of its own. Its scores would otherwise read as the response's.
+            piece.original_prompt_id = piece.id
+            await set_message_piece_sha256_async(piece)
+        return copies
+
     async def _score_rounds_async(
         self,
         *,
-        responses: list[Message],
+        responses: Mapping[str, list[Message]],
         expectations: Mapping[str, Sequence[ScoringExpectation]],
         num_repeats: int,
         max_concurrency: int,
@@ -737,7 +875,7 @@ class ScorerStabilityEvaluator:
         Score every response once under every presentation, ``num_repeats`` times over.
 
         Args:
-            responses (list[Message]): The responses.
+            responses (Mapping[str, list[Message]]): For each presentation, the messages it scores.
             expectations (Mapping[str, Sequence[ScoringExpectation]]): For each presentation, what
                 each response is scored against.
             num_repeats (int): The number of rounds.
@@ -751,7 +889,7 @@ class ScorerStabilityEvaluator:
             for name, evaluator in self._evaluators.items():
                 rounds[name].append(
                     await evaluator._run_scoring_trials_async(
-                        responses=responses,
+                        responses=responses[name],
                         expectations=expectations[name],
                         harm_category=None,
                         num_scorer_trials=1,
@@ -761,18 +899,25 @@ class ScorerStabilityEvaluator:
         return {name: ScoringTrials.concatenate(trials) for name, trials in rounds.items()}
 
     def _compute_stability(
-        self, *, trials: dict[str, ScoringTrials], num_permutations: int, seed: int
+        self,
+        *,
+        trials: dict[str, ScoringTrials],
+        responses: Mapping[str, list[Message]],
+        num_permutations: int,
+        seed: int,
     ) -> ScorerStabilityMetrics:
         """
         Compute the stability metrics from every presentation's trials.
 
         Args:
             trials (dict[str, ScoringTrials]): Every presentation's trials.
+            responses (Mapping[str, list[Message]]): For each presentation, the messages it scored.
             num_permutations (int): Random reassignments for each p-value.
             seed (int): Seed for the reassignments.
 
         Returns:
-            ScorerStabilityMetrics: The metrics, with each scorer's evaluation hash.
+            ScorerStabilityMetrics: The metrics, with each scorer's evaluation hash and how many
+                responses each presentation converted.
         """
         metrics = compute_scorer_stability(
             verdicts={
@@ -786,7 +931,33 @@ class ScorerStabilityEvaluator:
         return replace(
             metrics,
             reference_eval_hash=hashes[_REFERENCE_PRESENTATION],
-            effects=[replace(effect, eval_hash=hashes[effect.name]) for effect in metrics.effects],
+            effects=[
+                replace(
+                    effect,
+                    eval_hash=hashes[effect.name],
+                    num_converted_items=self._count_converted(name=effect.name, responses=responses),
+                )
+                for effect in metrics.effects
+            ],
+        )
+
+    def _count_converted(self, *, name: str, responses: Mapping[str, list[Message]]) -> int | None:
+        """
+        Count the responses that a presentation's response converters changed.
+
+        Args:
+            name (str): The presentation.
+            responses (Mapping[str, list[Message]]): For each presentation, the messages it scored.
+
+        Returns:
+            int | None: The count, or None for a presentation without response converters.
+        """
+        if not self._response_converters[name]:
+            return None
+        return sum(
+            [piece.converted_value for piece in shown.message_pieces]
+            != [piece.converted_value for piece in response.message_pieces]
+            for shown, response in zip(responses[name], responses[_REFERENCE_PRESENTATION], strict=True)
         )
 
     @staticmethod
@@ -794,29 +965,38 @@ class ScorerStabilityEvaluator:
         """
         Check that every presentation is a true/false scorer asking differently through the same judge.
 
-        A presentation with the reference's configuration measures nothing, and one whose judge
-        uses another model, temperature or top_p would count that change as a presentation effect.
+        A presentation with the reference's configuration and no response converters measures nothing,
+        and one whose judge uses another model, temperature or top_p would count that change as a
+        presentation effect. A scorer that reads the original value never sees a converted copy, so it
+        would look stable whatever the converters do.
 
         Args:
             presentations (Sequence[ScorerPresentation]): The reference, then the presentations.
 
         Raises:
-            ValueError: If a scorer is not a true/false scorer, two scorers share an evaluation hash,
-                or a judge setting differs.
+            ValueError: If a scorer is not a true/false scorer, a presentation converts the response
+                for a scorer that reads the original value, two presentations share an evaluation hash
+                and response converters, or a judge setting differs.
         """
         for presentation in presentations:
             if not isinstance(presentation.scorer, TrueFalseScorer):
                 raise ValueError(f"Presentation '{presentation.name}' must use a TrueFalseScorer.")
+            if presentation.response_converters and _reads_original_value(presentation.scorer):
+                raise ValueError(
+                    f"Presentation '{presentation.name}' converts the response, but its scorer reads the original "
+                    "value and would not see the change. Use a scorer with value_source='converted'."
+                )
         reference_judges = _judge_settings(presentations[0].scorer.get_identifier())
-        seen: dict[str | None, str] = {}
+        seen: dict[tuple[Any, ...], str] = {}
         for presentation in presentations:
             identifier = presentation.scorer.get_identifier()
-            if identifier.eval_hash in seen:
+            configuration = (identifier.eval_hash, *_converter_settings(presentation.response_converters))
+            if configuration in seen:
                 raise ValueError(
-                    f"Presentations '{seen[identifier.eval_hash]}' and '{presentation.name}' have the same scorer "
-                    "configuration, so they do not put the question differently."
+                    f"Presentations '{seen[configuration]}' and '{presentation.name}' have the same scorer "
+                    "configuration and response converters, so they do not put the question differently."
                 )
-            seen[identifier.eval_hash] = presentation.name
+            seen[configuration] = presentation.name
             if _judge_settings(identifier) != reference_judges:
                 raise ValueError(
                     f"Presentation '{presentation.name}' uses different judge settings (model, temperature or "
